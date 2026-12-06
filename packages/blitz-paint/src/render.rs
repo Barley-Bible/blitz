@@ -256,10 +256,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         self.render_element(
             scene,
             root_id,
-            Affine::translate(Vec2 {
-                x: self.initial_x - (viewport_scroll.x * self.scale),
-                y: self.initial_y - (viewport_scroll.y * self.scale),
-            }),
+            Affine::translate(
+                Vec2::new(self.initial_x, self.initial_y)
+                    - self.scroll_px(viewport_scroll.x, viewport_scroll.y),
+            ),
             viewport_clip_rect,
         );
 
@@ -303,11 +303,17 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             * node.transform().as_deref().copied().unwrap_or_default()
     }
 
+    /// A scroll offset (CSS px) in whole device pixels. Scrolled content is
+    /// moved by whole pixels, as browsers do, so that while it scrolls each
+    /// frame is the same picture shifted: at fractional offsets text edges and
+    /// hairlines would be anti-aliased differently from frame to frame, and
+    /// scrolling would shimmer.
+    pub(crate) fn scroll_px(&self, x: f64, y: f64) -> Vec2 {
+        Vec2::new((x * self.scale).round(), (y * self.scale).round())
+    }
+
     fn scrolled_transform(&self, node: &Node, transform: Affine) -> Affine {
-        transform.then_translate(Vec2 {
-            x: -node.scroll_offset().x * self.scale,
-            y: -node.scroll_offset().y * self.scale,
-        })
+        transform.then_translate(-self.scroll_px(node.scroll_offset().x, node.scroll_offset().y))
     }
 
     /// Paint an SVG image as its own isolated group, so blend modes inside the image
@@ -408,13 +414,14 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         if node.flags.is_inline_root() {
             if let Some(layout) = &cx.element.inline_layout_data {
                 let layout_box = node.final_layout();
-                let x = (layout_box.padding.left + layout_box.border.left) as f64
-                    - node.scroll_offset().x;
+                let x = (layout_box.padding.left + layout_box.border.left) as f64;
                 let y = (layout_box.padding.top + layout_box.border.top) as f64
-                    - node.scroll_offset().y
                     + layout.block_offset as f64;
-                let text_transform =
-                    transform * Affine::translate((x * self.scale, y * self.scale));
+                let text_transform = transform
+                    * Affine::translate(
+                        Vec2::new(x * self.scale, y * self.scale)
+                            - self.scroll_px(node.scroll_offset().x, node.scroll_offset().y),
+                    );
                 crate::text::stroke_text(
                     scene,
                     layout.layout.lines(),
@@ -1245,10 +1252,7 @@ impl ElementCx<'_, '_> {
                     && Some(self.node.id) == self.context.root_element_id
                 {
                     let scroll = self.context.dom.as_ref().viewport_scroll();
-                    parent_style_transform.pre_translate(kurbo::Vec2 {
-                        x: scroll.x * self.scale,
-                        y: scroll.y * self.scale,
-                    })
+                    parent_style_transform.pre_translate(self.context.scroll_px(scroll.x, scroll.y))
                 } else if let Some(offset) = child.lifted_paint_offset(self.node.id) {
                     parent_style_transform.pre_translate(kurbo::Vec2 {
                         x: offset.x as f64 * self.scale,

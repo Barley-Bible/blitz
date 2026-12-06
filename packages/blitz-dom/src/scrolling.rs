@@ -850,7 +850,24 @@ impl BaseDocument {
         self.scroll_to_fragment_with_behavior(fragment, ScrollBehavior::Smooth)
     }
 
+    /// While a touch pan is in progress, scroll to where the finger was at
+    /// this frame's time (interpolated between touch samples).
+    pub(crate) fn resolve_pan(&mut self) {
+        use crate::events::DragMode;
+        let DragMode::Panning(state) = &mut self.drag_mode else {
+            return;
+        };
+        let (x, y) = state.track.resampled(crate::fling::now_ms());
+        let (dx, dy) = (x - state.track.applied.0, y - state.track.applied.1);
+        state.track.applied = (x, y);
+        let target = state.target;
+        if dx != 0.0 || dy != 0.0 {
+            self.scroll_chain_by(Some(target), dx, dy);
+        }
+    }
+
     pub fn resolve_scroll_animation(&mut self) {
+        self.resolve_pan();
         match &mut self.scroll_animation {
             ScrollAnimationState::Fling(state) => {
                 let (done, over) = state.fling.progress_at(crate::fling::now_ms());

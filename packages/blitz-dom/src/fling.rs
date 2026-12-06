@@ -1,4 +1,5 @@
-//! Touch flings: the release velocity of a pan, and the curve the scroll
+//! Touch panning: where the page should be at each frame while the finger
+//! moves ([`Track`]), the release velocity of a pan, and the curve a fling
 //! follows afterwards.
 //!
 //! The curve matches Android's native scrolling (`OverScroller`, which
@@ -88,6 +89,98 @@ pub(crate) fn release_velocity(samples: &[Sample], now_ms: f64) -> Option<(f64, 
             / var_t
     };
     Some((slope(|p| p.1), slope(|p| p.2)))
+}
+
+/// How far behind the frame time a pan is drawn, so that the finger's
+/// position can be interpolated between two touch samples rather than taken
+/// from whichever one happened to arrive last (as Android resamples touch
+/// input; its default is 5 ms).
+const RESAMPLE_LATENCY_MS: f64 = 5.0;
+/// Past the newest sample, the position is predicted from the last two for at
+/// most half their interval and at most this long, and only if they are this
+/// far apart (Android's limits).
+const MAX_PREDICTION_MS: f64 = 8.0;
+const MIN_PREDICTION_INTERVAL_MS: f64 = 2.0;
+/// Frames keep coming this long after the last touch sample, so a pan's
+/// motion is drawn at every frame and not only when touch events arrive.
+const PAN_FRAMES_AFTER_MS: f64 = 50.0;
+
+/// A pan's path: the finger's total movement (CSS px, on the axes the pan may
+/// move) over time, and how much of it the scroll has followed so far.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Track {
+    /// (time ms, x, y), oldest first; only the recent ones are kept.
+    points: std::collections::VecDeque<(f64, f64, f64)>,
+    /// The movement the scroll offset reflects.
+    pub(crate) applied: (f64, f64),
+}
+
+impl Track {
+    pub(crate) fn new(time: f64) -> Track {
+        Track {
+            points: [(time, 0.0, 0.0)].into(),
+            applied: (0.0, 0.0),
+        }
+    }
+
+    /// The finger has moved by (dx, dy) since the last sample.
+    pub(crate) fn push(&mut self, time: f64, dx: f64, dy: f64) {
+        let (_, x, y) = self.points.back().copied().unwrap_or((time, 0.0, 0.0));
+        self.points.push_back((time, x + dx, y + dy));
+        while self.points.len() > 2 && time - self.points[1].0 > 100.0 {
+            self.points.pop_front();
+        }
+    }
+
+    /// The newest position.
+    pub(crate) fn latest(&self) -> (f64, f64) {
+        self.points.back().map_or((0.0, 0.0), |p| (p.1, p.2))
+    }
+
+    /// Where the finger was at `now` minus the resampling latency.
+    pub(crate) fn resampled(&self, now: f64) -> (f64, f64) {
+        let t = now - RESAMPLE_LATENCY_MS;
+        let n = self.points.len();
+        let Some(&(t1, x1, y1)) = self.points.back() else {
+            return (0.0, 0.0);
+        };
+        if t >= t1 {
+            // after the newest sample: predict a little, if the motion is known
+            if n < 2 {
+                return (x1, y1);
+            }
+            let (t0, x0, y0) = self.points[n - 2];
+            let interval = t1 - t0;
+            if interval < MIN_PREDICTION_INTERVAL_MS {
+                return (x1, y1);
+            }
+            let ahead = (t - t1).min(interval / 2.0).min(MAX_PREDICTION_MS);
+            let f = ahead / interval;
+            return (x1 + (x1 - x0) * f, y1 + (y1 - y0) * f);
+        }
+        // between two samples: interpolate (before the oldest: the oldest)
+        let i = self.points.partition_point(|p| p.0 <= t);
+        if i == 0 {
+            let p = self.points[0];
+            return (p.1, p.2);
+        }
+        let (a, b) = (self.points[i - 1], self.points[i]);
+        let f = if b.0 > a.0 {
+            (t - a.0) / (b.0 - a.0)
+        } else {
+            1.0
+        };
+        (a.1 + (b.1 - a.1) * f, a.2 + (b.2 - a.2) * f)
+    }
+
+    /// Whether frames should keep coming: the finger moved recently, or the
+    /// scroll hasn't caught up with it yet.
+    pub(crate) fn needs_frames(&self, now: f64) -> bool {
+        self.points
+            .back()
+            .is_some_and(|p| now - p.0 < PAN_FRAMES_AFTER_MS)
+            || self.applied != self.latest()
+    }
 }
 
 /// A fling in progress.
@@ -223,6 +316,26 @@ mod tests {
         let fast = Fling::new(0.0, 0.0, 100.0, 1.0).unwrap();
         let capped = Fling::new(0.0, 0.0, 8.0, 1.0).unwrap();
         assert_eq!(fast.distance_y, capped.distance_y);
+    }
+
+    #[test]
+    fn a_track_is_resampled_between_touch_samples() {
+        let mut t = Track::new(0.0);
+        // moves of 10 px arriving unevenly: at 8, 9 and 24 ms
+        t.push(8.0, 0.0, 10.0);
+        t.push(9.0, 0.0, 10.0);
+        t.push(24.0, 0.0, 10.0);
+        // frames at 16 and 32 ms see the finger 5 ms earlier, interpolated
+        let (_, y) = t.resampled(16.0); // 11 ms: between 9 ms (20) and 24 ms (30)
+        assert!((y - (20.0 + 10.0 * 2.0 / 15.0)).abs() < 1e-9, "{y}");
+        // past the newest sample: predicted at most half the last interval (7.5 ms)
+        let (_, y) = t.resampled(40.0);
+        assert!((y - 35.0).abs() < 1e-9, "{y}");
+        // before the first sample: where the pan started
+        assert_eq!(t.resampled(2.0), (0.0, 0.0));
+        assert!(t.needs_frames(40.0));
+        t.applied = t.latest();
+        assert!(!t.needs_frames(100.0));
     }
 
     #[test]

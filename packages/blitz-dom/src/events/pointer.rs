@@ -19,7 +19,7 @@ use taffy::AbsoluteAxis;
 
 use crate::{
     BaseDocument,
-    fling::{Fling, Sample as PanSample, release_velocity},
+    fling::{Fling, Sample as PanSample, Track, release_velocity},
     node::{ScrollbarRef, SpecialElementData},
     scrolling::{FlingState, ScrollAnimationState},
 };
@@ -34,6 +34,9 @@ pub(crate) struct PanState {
     /// Whether vertical panning is permitted by the `touch-action` property.
     pub(crate) allow_y: bool,
     pub(crate) samples: VecDeque<PanSample>,
+    /// The pan's path, from which the scroll is set at each frame
+    /// (see [`BaseDocument::resolve_pan`]).
+    pub(crate) track: Track,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -79,6 +82,7 @@ impl PanState {
         self.last_x = screen_x;
         self.last_y = screen_y;
 
+        self.track.push(time_ms, dx, dy);
         self.samples.push_back(PanSample {
             time: time_ms,
             // TODO: account for scroll delta not applied due to clamping
@@ -221,6 +225,7 @@ pub(crate) fn handle_pointermove(
                             allow_x,
                             allow_y,
                             samples: VecDeque::with_capacity(200),
+                            track: Track::new(crate::fling::now_ms()),
                         });
                     }
                 }
@@ -231,11 +236,15 @@ pub(crate) fn handle_pointermove(
     if let DragMode::Panning(state) = &mut doc.drag_mode {
         let time_ms = crate::fling::now_ms();
 
-        let target = state.target;
         let (dx, dy) = state.update(time_ms, event.screen_x(), event.screen_y());
-
-        let has_changed = doc.scroll_chain_by(Some(target), dx, dy);
-        return has_changed;
+        // The scroll follows at the next frame, resampled to the frame's time
+        // (BaseDocument::resolve_pan), so it moves evenly however touch events
+        // and frames happen to interleave.
+        let moved = dx != 0.0 || dy != 0.0;
+        if moved {
+            doc.shell_provider.request_redraw();
+        }
+        return moved;
     }
 
     if let DragMode::ScrollbarDrag(state) = &mut doc.drag_mode {
@@ -545,6 +554,15 @@ pub(crate) fn handle_pointerup(
     if let DragMode::ScrollbarDrag(state) = &drag_mode {
         doc.show_scrollbars(state.scrollbar.node_id);
         doc.shell_provider.request_redraw();
+    }
+
+    // the pan's last movement, not drawn yet
+    if let DragMode::Panning(state) = &drag_mode {
+        let (x, y) = state.track.latest();
+        let (dx, dy) = (x - state.track.applied.0, y - state.track.applied.1);
+        if dx != 0.0 || dy != 0.0 {
+            doc.scroll_chain_by(Some(state.target), dx, dy);
+        }
     }
 
     if let DragMode::Panning(state) = &drag_mode

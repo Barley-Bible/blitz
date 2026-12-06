@@ -2507,6 +2507,8 @@ impl BaseDocument {
             | custom_widget_is_animating
             | (self.scroll_animation != ScrollAnimationState::None)
             | self.scrollbars_animating()
+            | matches!(&self.drag_mode, crate::events::DragMode::Panning(pan)
+                if pan.track.needs_frames(crate::fling::now_ms()))
     }
 
     /// Record pending [`DeviceChanges`] and request a redraw so that they are

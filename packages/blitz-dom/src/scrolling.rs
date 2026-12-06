@@ -110,9 +110,7 @@ pub(crate) struct ScrollRequest {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct FlingState {
     pub(crate) target: NodeId,
-    pub(crate) last_seen_time: f64,
-    pub(crate) x_velocity: f64,
-    pub(crate) y_velocity: f64,
+    pub(crate) fling: crate::fling::Fling,
 }
 
 /// State driving a smooth (animated) scroll towards a target offset. Used for
@@ -854,27 +852,18 @@ impl BaseDocument {
 
     pub fn resolve_scroll_animation(&mut self) {
         match &mut self.scroll_animation {
-            ScrollAnimationState::Fling(fling_state) => {
-                let time_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_millis() as u64 as f64;
-
-                let time_diff_ms = time_ms - fling_state.last_seen_time;
-
-                // 0.95 @ 60fps normalized to actual frame times
-                let deceleration = 1.0 - ((0.05 / 16.66666) * time_diff_ms);
-
-                fling_state.x_velocity *= deceleration;
-                fling_state.y_velocity *= deceleration;
-                fling_state.last_seen_time = time_ms;
-                let fling_state = fling_state.clone();
-
-                let dx = fling_state.x_velocity * time_diff_ms;
-                let dy = fling_state.y_velocity * time_diff_ms;
-
-                self.scroll_chain_by(Some(fling_state.target), dx, dy);
-                if fling_state.x_velocity.abs() < 0.1 && fling_state.y_velocity.abs() < 0.1 {
+            ScrollAnimationState::Fling(state) => {
+                let (done, over) = state.fling.progress_at(crate::fling::now_ms());
+                let step = done - state.fling.done;
+                state.fling.done = done;
+                let (target, dx, dy) = (
+                    state.target,
+                    state.fling.distance_x * step,
+                    state.fling.distance_y * step,
+                );
+                // stop at the end of the curve, or once the scroll can't go further
+                let moved = self.scroll_chain_by(Some(target), dx, dy);
+                if over || (!moved && (dx != 0.0 || dy != 0.0)) {
                     self.scroll_animation = ScrollAnimationState::None;
                 }
             }

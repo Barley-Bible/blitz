@@ -88,7 +88,7 @@ impl BaseDocument {
         }
 
         // Propagate damage flags (from mutation and restyles) up and down the tree
-        self.propagate_damage_flags(root_node_id);
+        let damage = self.propagate_damage_flags(root_node_id);
         timer.record_time("damage");
 
         // Fix up tree for layout (insert anonymous blocks as necessary, etc)
@@ -104,8 +104,24 @@ impl BaseDocument {
         self.flush_pending_style_images();
         timer.record_time("pconstruct");
 
-        // Next we resolve layout with the data resolved by stlist
+        // Next we resolve layout with the data resolved by stlist, keeping
+        // what each scrolled box shows in place (scroll anchoring)
+        // (only when boxes may move: picking anchors walks every node)
+        let relayout = !self.incremental_layout
+            || damage.intersects(
+                crate::layout::damage::ONLY_RELAYOUT
+                    | crate::layout::damage::CONSTRUCT_BOX
+                    | crate::layout::damage::CONSTRUCT_FC
+                    | crate::layout::damage::CONSTRUCT_DESCENDENT
+                    | style::selector_parser::RestyleDamage::RELAYOUT,
+            );
+        let anchors = if relayout {
+            self.select_scroll_anchors()
+        } else {
+            vec![]
+        };
         self.resolve_layout();
+        self.apply_scroll_anchors(anchors);
         self.clamp_viewport_scroll();
         self.clamp_scroll_animation();
         self.check_resize_observers();

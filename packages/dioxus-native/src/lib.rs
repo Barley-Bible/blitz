@@ -81,6 +81,90 @@ use winit::{
     window::Window,
 };
 
+thread_local! {
+    static PENDING_WINDOWS: std::cell::RefCell<Vec<(VirtualDom, WindowAttributes)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static WINDOW_PROXY: std::cell::RefCell<Option<BlitzShellProxy>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Open another window while the app runs, showing `vdom` (a virtual dom of
+/// its own, which may read the first window's signals: they live on the
+/// same thread). It opens on the next turn of the event loop, with the
+/// fonts, renderer options and providers the first window was given.
+/// Closing the first window closes this one too. False before the app has
+/// started.
+pub fn open_window(vdom: VirtualDom, attributes: WindowAttributes) -> bool {
+    let Some(proxy) = WINDOW_PROXY.with(|p| p.borrow().clone()) else {
+        return false;
+    };
+    PENDING_WINDOWS.with(|p| p.borrow_mut().push((vdom, attributes)));
+    proxy.send_event(BlitzShellEvent::embedder_event(
+        DioxusNativeEvent::OpenWindows,
+    ));
+    true
+}
+
+/// Close a window opened with [`open_window`] (its id: `use_window().id()`).
+pub fn close_window(window_id: winit::window::WindowId) {
+    if let Some(proxy) = WINDOW_PROXY.with(|p| p.borrow().clone()) {
+        proxy.send_event(BlitzShellEvent::CloseWindow { window_id });
+    }
+}
+
+pub(crate) fn take_pending_windows() -> Vec<(VirtualDom, WindowAttributes)> {
+    PENDING_WINDOWS.with(|p| std::mem::take(&mut *p.borrow_mut()))
+}
+
+/// What a window opened later is made with: the first window's providers,
+/// fonts and renderer options.
+pub(crate) struct WindowTemplate {
+    net_provider: Arc<dyn blitz_traits::net::NetProvider>,
+    html_parser_provider: Option<Arc<dyn blitz_dom::HtmlParserProvider>>,
+    font_ctx: Option<FontContext>,
+    base_color: Option<Color>,
+    alpha_mode: Option<CompositeAlphaMode>,
+    #[cfg(any(feature = "vello", feature = "vello-gpu"))]
+    features: Option<Features>,
+    #[cfg(any(feature = "vello", feature = "vello-gpu"))]
+    limits: Option<Limits>,
+}
+
+impl WindowTemplate {
+    pub(crate) fn window_config(
+        &self,
+        vdom: VirtualDom,
+        attributes: WindowAttributes,
+    ) -> WindowConfig<DioxusNativeWindowRenderer> {
+        vdom.provide_root_context(Arc::clone(&self.net_provider));
+        if let Some(p) = &self.html_parser_provider {
+            vdom.provide_root_context(Arc::clone(p));
+        }
+        let doc = DioxusDocument::new(
+            vdom,
+            DocumentConfig {
+                net_provider: Some(Arc::clone(&self.net_provider)),
+                html_parser_provider: self.html_parser_provider.clone(),
+                navigation_provider: Some(Arc::new(DioxusNativeNavigationProvider) as _),
+                font_ctx: self.font_ctx.clone(),
+                style_threading: StyleThreading::Parallel,
+                ..Default::default()
+            },
+        );
+        #[cfg(any(feature = "vello", feature = "vello-gpu"))]
+        let renderer = DioxusNativeWindowRenderer::with_options(RendererOptions {
+            base_color: self.base_color,
+            alpha_mode: self.alpha_mode,
+            features: self.features,
+            limits: self.limits.clone(),
+        });
+        #[cfg(not(any(feature = "vello", feature = "vello-gpu")))]
+        let renderer = DioxusNativeWindowRenderer::with_options(RendererOptions {
+            base_color: self.base_color,
+            alpha_mode: self.alpha_mode,
+        });
+        WindowConfig::with_attributes(Box::new(doc) as _, renderer, attributes)
+    }
+}
+
 pub fn use_window() -> Arc<dyn Window> {
     use_hook(consume_context::<Arc<dyn Window>>)
 }
@@ -213,6 +297,20 @@ pub fn launch_cfg_with_props<P: Clone + 'static, M: 'static>(
 
     let navigation_provider = Some(Arc::new(DioxusNativeNavigationProvider) as _);
 
+    // Windows opened later are made the same way
+    let template = WindowTemplate {
+        net_provider: Arc::clone(&net_provider),
+        html_parser_provider: html_parser_provider.clone(),
+        font_ctx: config.font_ctx.clone(),
+        base_color: config.base_color,
+        alpha_mode: config.alpha_mode,
+        #[cfg(any(feature = "vello", feature = "vello-gpu"))]
+        features,
+        #[cfg(any(feature = "vello", feature = "vello-gpu"))]
+        limits: limits.clone(),
+    };
+    WINDOW_PROXY.with(|p| *p.borrow_mut() = Some(proxy.clone()));
+
     // Create document + window from the baked virtualdom
     let doc = DioxusDocument::new(
         vdom,
@@ -245,6 +343,7 @@ pub fn launch_cfg_with_props<P: Clone + 'static, M: 'static>(
     // Create application
     #[allow(unused_mut)]
     let mut application = DioxusNativeApplication::new(proxy, event_queue, config);
+    application.set_template(template);
     #[cfg(feature = "devtools")]
     application.set_devtools_shortcuts(devtools_shortcuts);
 

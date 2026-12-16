@@ -25,6 +25,9 @@ pub enum DioxusNativeEvent {
     #[cfg(all(feature = "hot-reload", debug_assertions))]
     DevserverEvent(dioxus_devtools::DevserverMsg),
 
+    /// Open the windows queued by [`crate::open_window`].
+    OpenWindows,
+
     /// Create a new head element from the Link and Title elements
     ///
     /// todo(jon): these should probabkly be synchronous somehow
@@ -38,6 +41,10 @@ pub enum DioxusNativeEvent {
 
 pub struct DioxusNativeApplication {
     pending_window: Option<WindowConfig<DioxusNativeWindowRenderer>>,
+    /// How to make the documents and renderers of windows opened later
+    template: Option<crate::WindowTemplate>,
+    /// The first window: closing it closes the others and ends the app
+    primary: Option<WindowId>,
     inner: BlitzApplication<DioxusNativeWindowRenderer>,
     event_handlers: Rc<WindowEventHandlers>,
     #[cfg(feature = "devtools")]
@@ -62,6 +69,8 @@ impl DioxusNativeApplication {
     ) -> Self {
         Self {
             pending_window: Some(config),
+            template: None,
+            primary: None,
             inner: BlitzApplication::new(proxy, event_queue),
             event_handlers: Rc::new(WindowEventHandlers::default()),
             #[cfg(feature = "devtools")]
@@ -113,12 +122,73 @@ impl DioxusNativeApplication {
         self.inner.add_window(window_config);
     }
 
+    pub(crate) fn set_template(&mut self, template: crate::WindowTemplate) {
+        self.template = Some(template);
+    }
+
+    /// Give a new window's document the contexts every window has, and
+    /// build it.
+    fn attach(&self, window: &mut View<DioxusNativeWindowRenderer>) {
+        let winit_window = Arc::clone(&window.window);
+        let renderer = window.renderer.clone();
+        let window_id = window.window_id();
+        let doc = window.downcast_doc_mut::<DioxusDocument>();
+
+        doc.vdom.in_scope(ScopeId::ROOT, || {
+            let shared: Rc<dyn dioxus_document::Document> = Rc::new(DioxusNativeDocument::new(
+                self.inner.proxy.clone(),
+                window_id,
+            ));
+            provide_context(shared);
+            provide_context(self.event_handlers.clone());
+        });
+
+        // Add shell provider
+        let shell_provider = doc.inner.borrow().shell_provider.clone();
+        doc.vdom
+            .in_scope(ScopeId::ROOT, move || provide_context(shell_provider));
+
+        // Add history
+        let history_provider: Rc<dyn History> = Rc::new(MemoryHistory::default());
+        doc.vdom
+            .in_scope(ScopeId::ROOT, move || provide_context(history_provider));
+
+        // Add renderer
+        doc.vdom
+            .in_scope(ScopeId::ROOT, move || provide_context(renderer));
+
+        // Add winit window
+        doc.vdom
+            .in_scope(ScopeId::ROOT, move || provide_context(winit_window));
+
+        // Queue rebuild
+        doc.initial_build();
+
+        // And then request redraw
+        window.request_redraw();
+    }
+
+    /// Open the windows [`crate::open_window`] queued, while the app runs.
+    fn open_pending_windows(&mut self, event_loop: &dyn ActiveEventLoop) {
+        let Some(template) = &self.template else {
+            return;
+        };
+        for (vdom, attributes) in crate::take_pending_windows() {
+            let config = template.window_config(vdom, attributes);
+            let mut window = View::init(config, event_loop, &self.inner.proxy);
+            self.attach(&mut window);
+            window.resume();
+            self.inner.windows.insert(window.window_id(), window);
+        }
+    }
+
     fn handle_dioxus_native_event(
         &mut self,
         event_loop: &dyn ActiveEventLoop,
         event: &DioxusNativeEvent,
     ) {
         match event {
+            DioxusNativeEvent::OpenWindows => self.open_pending_windows(event_loop),
             #[cfg(all(feature = "hot-reload", debug_assertions))]
             DioxusNativeEvent::DevserverEvent(event) => match event {
                 dioxus_devtools::DevserverMsg::HotReload(hotreload_message) => {
@@ -197,44 +267,9 @@ impl ApplicationHandler for DioxusNativeApplication {
 
         if let Some(config) = self.pending_window.take() {
             let mut window = View::init(config, event_loop, &self.inner.proxy);
-            let winit_window = Arc::clone(&window.window);
-            let renderer = window.renderer.clone();
+            self.attach(&mut window);
             let window_id = window.window_id();
-            let doc = window.downcast_doc_mut::<DioxusDocument>();
-
-            doc.vdom.in_scope(ScopeId::ROOT, || {
-                let shared: Rc<dyn dioxus_document::Document> = Rc::new(DioxusNativeDocument::new(
-                    self.inner.proxy.clone(),
-                    window_id,
-                ));
-                provide_context(shared);
-                provide_context(self.event_handlers.clone());
-            });
-
-            // Add shell provider
-            let shell_provider = doc.inner.borrow().shell_provider.clone();
-            doc.vdom
-                .in_scope(ScopeId::ROOT, move || provide_context(shell_provider));
-
-            // Add history
-            let history_provider: Rc<dyn History> = Rc::new(MemoryHistory::default());
-            doc.vdom
-                .in_scope(ScopeId::ROOT, move || provide_context(history_provider));
-
-            // Add renderer
-            doc.vdom
-                .in_scope(ScopeId::ROOT, move || provide_context(renderer));
-
-            // Add winit window
-            doc.vdom
-                .in_scope(ScopeId::ROOT, move || provide_context(winit_window));
-
-            // Queue rebuild
-            doc.initial_build();
-
-            // And then request redraw
-            window.request_redraw();
-
+            self.primary = Some(window_id);
             // todo(jon): we should actually mess with the pending windows instead of passing along the contexts
             self.inner.windows.insert(window_id, window);
         }
@@ -258,6 +293,20 @@ impl ApplicationHandler for DioxusNativeApplication {
         }
         self.event_handlers
             .apply_event(window_id, &event, event_loop);
+        // Closing the first window closes the others (opened later, they
+        // may use its state) before it, and so ends the app
+        if matches!(event, WindowEvent::CloseRequested) && Some(window_id) == self.primary {
+            let others: Vec<WindowId> = self
+                .inner
+                .windows
+                .keys()
+                .copied()
+                .filter(|id| *id != window_id)
+                .collect();
+            for id in others {
+                drop(self.inner.windows.remove(&id));
+            }
+        }
         self.inner.window_event(event_loop, window_id, event);
     }
 

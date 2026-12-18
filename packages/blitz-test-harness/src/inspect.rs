@@ -67,6 +67,80 @@ impl<D: Document> Harness<D> {
         }
     }
 
+    /// Scroll each scroll container that holds the first element matching
+    /// `selector`, innermost first, by just enough to bring the element into
+    /// its visible box (its start edge, if it is larger than the box). Boxes
+    /// showing the element's centre are left alone, as WebDriver's Element
+    /// Click leaves an element whose in-view centre point it can find. The
+    /// viewport is not scrolled.
+    pub fn scroll_into_view(&mut self, selector: &str) {
+        let node_id = self.node(selector);
+        let mut from = node_id;
+        loop {
+            let step = {
+                let doc = self.base();
+                let mut next = doc.get_node(from).and_then(|n| n.containing_block());
+                let mut found = None;
+                while let Some(c) = next {
+                    let node = doc.get_node(c).expect("node does not exist");
+                    // the root element's scrolling is the viewport's
+                    if node.is_scroll_container() && node.containing_block().is_some() {
+                        found = Some(c);
+                        break;
+                    }
+                    next = node.containing_block();
+                }
+                found.map(|c| {
+                    let target = self.layout_rect_of(node_id);
+                    let node = doc.get_node(c).unwrap();
+                    let layout = node.final_layout();
+                    let scroll = *node.scroll_offset();
+                    // `layout_rect_of` takes a box's own scroll offset off its
+                    // position; the box itself does not move when it scrolls
+                    let outer = self.layout_rect_of(c);
+                    let left = outer.x + scroll.x as f32 + layout.border.left;
+                    let top = outer.y + scroll.y as f32 + layout.border.top;
+                    let width = layout.size.width
+                        - layout.border.left
+                        - layout.border.right
+                        - layout.scrollbar_size.width;
+                    let height = layout.size.height
+                        - layout.border.top
+                        - layout.border.bottom
+                        - layout.scrollbar_size.height;
+                    // as WebDriver: only when its centre is out of the box
+                    let delta = |start: f32, size: f32, view_start: f32, view_size: f32| {
+                        let centre = start + size / 2.0;
+                        if (view_start..=view_start + view_size).contains(&centre) {
+                            0.0
+                        } else if start < view_start || size > view_size {
+                            start - view_start
+                        } else if start + size > view_start + view_size {
+                            start + size - (view_start + view_size)
+                        } else {
+                            0.0
+                        }
+                    };
+                    let dx = delta(target.x, target.width, left, width);
+                    let dy = delta(target.y, target.height, top, height);
+                    (c, dx, dy)
+                })
+            };
+            let Some((container, dx, dy)) = step else {
+                break;
+            };
+            if dx != 0.0 || dy != 0.0 {
+                self.base_mut().scroll_by(
+                    container,
+                    dx as f64,
+                    dy as f64,
+                    blitz_dom::ScrollBehavior::Instant,
+                );
+            }
+            from = container;
+        }
+    }
+
     /// The center of the border-box of the first element matching `selector`,
     /// in page coordinates
     pub fn center_of(&self, selector: &str) -> (f32, f32) {

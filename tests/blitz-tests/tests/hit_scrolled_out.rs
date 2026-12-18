@@ -54,3 +54,34 @@ fn a_positioned_header_is_still_hit_first() {
     doc.resolve(0.0);
     assert_eq!(hit(&doc, 10.0, 25.0), Some(id(&doc, "#head")));
 }
+
+/// The harness clicks an element scrolled out of a box the way WebDriver
+/// does: it scrolls the element into view first, then clicks where it is.
+#[test]
+fn the_harness_scrolls_an_element_into_view_to_click_it() {
+    let items: String = (0..20)
+        .map(|i| format!(r#"<div style="height:100px"><input id="c{i}" type="checkbox" style="width:20px;height:20px"></div>"#))
+        .collect();
+    let mut h = blitz_test_harness::Harness::from_html(&format!(
+        r#"<html><body style="margin:0"><div id="head" style="height:50px"></div><div id="s" style="height:300px; overflow-y:scroll">{items}</div></body></html>"#
+    ));
+    let offset = |h: &blitz_test_harness::Harness<HtmlDocument>| {
+        h.base().get_node(h.node("#s")).unwrap().scroll_offset().y
+    };
+    // in view: no scrolling
+    h.click("#c1");
+    assert_eq!(offset(&h), 0.0);
+    // below the box: scrolled just enough to show it
+    h.click("#c9");
+    assert!(offset(&h) > 600.0 && offset(&h) < 700.0, "{}", offset(&h));
+    let checked = |h: &blitz_test_harness::Harness<HtmlDocument>, sel: &str| {
+        h.base()
+            .get_node(h.node(sel))
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .checkbox_input_checked()
+    };
+    assert_eq!(checked(&h, "#c9"), Some(true));
+    assert_eq!(checked(&h, "#c1"), Some(true));
+}

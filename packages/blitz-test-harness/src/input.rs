@@ -94,7 +94,12 @@ pub fn key_event(key: Key, state: KeyState, modifiers: Modifiers) -> BlitzKeyEve
 
 impl<D: Document> Harness<D> {
     /// Click (pointer down + up) the center of the first element matching `selector`
+    ///
+    /// The element is first scrolled into the boxes that clip it (see
+    /// [`scroll_into_view`](Self::scroll_into_view)), as WebDriver's Element
+    /// Click does: content scrolled out of a box can't be hit.
     pub fn click(&mut self, selector: &str) {
+        self.scroll_into_view(selector);
         let (x, y) = self.center_of(selector);
         self.click_at(x, y);
     }
@@ -149,7 +154,10 @@ impl<D: Document> Harness<D> {
     }
 
     /// Tap (touch down + up) the center of the first element matching `selector`
+    ///
+    /// Scrolled into view first, like [`click`](Self::click).
     pub fn tap(&mut self, selector: &str) {
+        self.scroll_into_view(selector);
         let (x, y) = self.center_of(selector);
         self.tap_at(x, y);
     }

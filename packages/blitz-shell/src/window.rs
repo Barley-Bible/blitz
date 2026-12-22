@@ -395,15 +395,29 @@ impl<Rend: WindowRenderer> View<Rend> {
     }
 
     pub fn poll(&mut self) -> bool {
-        if let Some(waker) = &self.waker {
-            let cx = std::task::Context::from_waker(waker);
-            if self.doc.poll(Some(cx)) {
+        let Some(waker) = self.waker.clone() else {
+            return false;
+        };
+        let mut changed = false;
+        // A document that rendered is polled again when its next frame is
+        // drawn. With no surface (suspended) no frame comes, so poll on until
+        // it waits for work: only then is the waker registered for its next
+        // wake up (a timer, a task), and without that the document would
+        // stall until the surface came back. A few rounds at most; after
+        // that, come back through the event loop.
+        for _ in 0..16 {
+            let cx = std::task::Context::from_waker(&waker);
+            if !self.doc.poll(Some(cx)) {
+                return changed;
+            }
+            changed = true;
+            if self.renderer.is_active() {
                 self.request_redraw();
                 return true;
             }
         }
-
-        false
+        waker.wake_by_ref();
+        changed
     }
 
     pub fn request_redraw(&self) {

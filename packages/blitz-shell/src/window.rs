@@ -383,8 +383,11 @@ impl<Rend: WindowRenderer> View<Rend> {
         true
     }
 
+    /// The surface is gone (on Android: the app went to the background or
+    /// the screen went off). The document keeps its waker, so its tasks go
+    /// on running (a program reading aloud with the screen off, say); only
+    /// painting stops until the surface is back.
     pub fn suspend(&mut self) {
-        self.waker = None;
         self.renderer.suspend();
 
         #[cfg(feature = "custom-widget")]
